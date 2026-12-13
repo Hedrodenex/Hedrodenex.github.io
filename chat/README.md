@@ -38,6 +38,7 @@
 
 ### 输入与消息
 - 流式输出、停止、错误重试、重新生成。
+- 重新生成保留旧回答：每次结果存为该消息的一个版本，气泡内 `‹ i/n ›` 切换；切换后历史回放使用选中版本。
 - 流式回复每 800ms 节流落盘，切后台或刷新不会整段丢失（重载后按普通部分回复显示）。
 - 最小 Markdown：代码块、行内代码、粗体、斜体、链接。
 - 代码块复制按钮；长按气泡复制 / 重新生成 / 删除。
@@ -106,7 +107,7 @@ index.html
 | 历史组装 | `contentFor(message)`、`historyFor(conv)` |
 | 请求 | `streamOpenAI`、`streamAnthropic`、`readSSE`、`httpErr` |
 | 渲染 | `msgEl`、`renderChat`、`paintStream`、`msgElById`、`md` / `inlineMd` |
-| 发送 | `onSendClick`、`send`、`generate`（含 `schedulePaint` / `saveStreaming`）、`retryMsg`、`regenerate`、`waitIdle` |
+| 发送 | `onSendClick`、`send`、`generate`（含 `schedulePaint` / `saveStreaming`）、`retryMsg`、`regenerate`、`ensureVersions` / `syncVersion` / `switchVariant`、`waitIdle` |
 | 会话 | `openConv`、`newConv`、`deleteConv`、`clearMessages`、`isEmptyConv` / `pruneConv` / `pruneEmptyConvs` |
 | 面板 | `openSheet` / `closeSheet`、`ask`、`confirmModal`、`openSettings`、`openAssistant`、`openParams`、`openConvActions` |
 | 持久化 | `idbPut` / `idbAll` / `idbDel` / `idbClear`、`idbReplaceAll`、`removeConvDB`、`flushStreaming` |
@@ -153,9 +154,13 @@ message = {
   usage?,                                // prompt/completion/cache tokens
   images?: [{ url, detail, w, h }],      // 仅 user，JPEG data URL
   serverToolCalls?, annotations?,        // 联网工具原始数据，回放必需
-  error?                                 // 失败信息
+  error?,                                // 失败信息
+  versions?: [{ content, ts, reasoning?, usage?,
+                serverToolCalls?, annotations?, error? }],  // assistant 的回答版本
+  vIndex?                                // 当前显示的版本下标
 }
 ```
+> `versions` 只在重新生成后出现（长度 > 1 时气泡显示 `‹ i/n ›`）。切换只改显示的实时字段与 `vIndex`，数组顺序不变；切到旧版后发送，`historyFor` 回放的就是该版本。
 
 > 新增消息字段不需要改 IndexedDB 版本；新增 store/index 才需要升 `DB_VER` 并写迁移。
 
@@ -197,7 +202,7 @@ message = {
 - API Key 只在 `localStorage`，不写进 HTML/仓库；备份文件也不含 Key。
 - 静态托管只能看到访问日志（IP/UA/路径/时间），看不到 Key 和聊天内容。
 - 你的消息、图片、工具查询会发给所选模型服务商，受其留存/训练政策约束；本地模型则不出网。
-- JSON 备份包含图片 base64、usage、工具原始数据（含加密签名），体积可能较大。
+- JSON 备份包含图片 base64、usage、工具原始数据（含加密签名）、重新生成保留的各版本回答，体积可能较大。
 - Markdown 导出不包含图片本体，只留 `[图片]` 占位。
 - iOS/PWA 存储可能因「清除网站数据」、卸载图标或极端存储压力丢失；**定期导出 JSON**。
 - 页面 URL 公开也可接受：壳是公开的，但没有你的 Key；介意的话可在 Cloudflare Access 前加一层登录。
@@ -256,6 +261,9 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 - 助手入口：抽屉内 `✎` 编辑、`＋` 新建助手；空状态与助手选择面板同样可新建；保存不会误建会话。
 - 流错误：流内 `{"error":...}` 与非 SSE 200 响应会显性报错，不再产出空回复。
 - 流式中删除会话：刷新后不会复活；「清空所有会话」保留 API Key 与助手。
+- 回答版本：重新生成保留旧回答，气泡内 `‹ i/n ›` 切换；刷新后版本与当前选择都保留。
+- 历史回放：切到旧版后发送，抓到的请求体使用选中版本内容，不使用未选中的新版本。
+- 重新生成只对最后一条助手回答生效；错误消息的「重试」也走同一套版本逻辑。
 - 待补：真机 Safari 全链路（添加照片、联网、长按、深浅色、键盘）。
 
 ---
@@ -275,7 +283,7 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 - 无成本估算；只有 token usage。
 
 **与官方 `deepseek-ai/chat-demo` 的主要差距（2026-12-13 对照自检）**
-- 无消息分支/版本切换：重新生成会替换当前回答；官方保留旧回答并可切换。
+- 仅支持「助手回答版本」：重新生成保留旧版并可切换；仍不支持编辑用户提问生成分支、完整消息树/树状视图，重新生成也只对最后一条回答生效。
 - 未接 Files API：图片压成 JPEG 内联（最多 6 张）；官方上传原件、支持文档与粘贴/拖拽。
 - 无服务端自动标题、`latest_reminder`、`safety_check`，也没有会话摘要与按需加载（本项目启动时全量读入）。
 - 导入导出为 JSON；官方为 ZIP v3 + 暂存区校验 + 消息树。
@@ -310,7 +318,7 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 
 ```
 ios-chat-harness/
-├─ index.html   # 应用本体（约 2646 行 / 100 KB）
+├─ index.html   # 应用本体（约 2753 行 / 104 KB）
 └─ README.md    # 本文件
 ```
 

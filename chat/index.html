@@ -107,6 +107,10 @@ button{background:none;border:0;padding:0;cursor:pointer}
 .msg .msg-time{font-size:10px;color:var(--muted);margin-top:5px;text-align:left;font-variant-numeric:tabular-nums;opacity:.8}
 .msg.user .msg-time{color:inherit;opacity:.45;text-align:right}
 .msg .retry{margin-top:8px;padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:var(--panel);font-size:13px}
+.verbar{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11px;color:var(--muted)}
+.verbtn{width:24px;height:24px;border-radius:7px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:14px;line-height:1;display:grid;place-items:center}
+.verbtn:active{background:var(--panel2);color:var(--text)}
+.verlabel{font-variant-numeric:tabular-nums}
 pre{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;overflow-x:auto;margin:8px 0;font-size:13px;line-height:1.5}
 .codeblock{position:relative}
 .codeblock pre{margin:8px 0}
@@ -839,6 +843,30 @@ function msgEl(m){
     });
     d.appendChild(sb);
   }
+  if(m.versions && m.versions.length > 1){
+    var vi = (typeof m.vIndex === 'number' && m.vIndex >= 0 && m.vIndex < m.versions.length) ? m.vIndex : 0;
+    var vb = document.createElement('div');
+    vb.className = 'verbar';
+    var pv = document.createElement('button');
+    pv.className = 'verbtn';
+    pv.textContent = '‹';
+    pv.dataset.ver = m.id;
+    pv.dataset.dir = '-1';
+    pv.setAttribute('aria-label', '上一版');
+    var vl = document.createElement('span');
+    vl.className = 'verlabel';
+    vl.textContent = (vi + 1) + ' / ' + m.versions.length;
+    var nx = document.createElement('button');
+    nx.className = 'verbtn';
+    nx.textContent = '›';
+    nx.dataset.ver = m.id;
+    nx.dataset.dir = '1';
+    nx.setAttribute('aria-label', '下一版');
+    vb.appendChild(pv);
+    vb.appendChild(vl);
+    vb.appendChild(nx);
+    d.appendChild(vb);
+  }
   if(m.error){
     d.classList.remove('streaming');
     var err = document.createElement('div');
@@ -1036,6 +1064,7 @@ function flushStreaming(){
         var snap = Object.assign({}, m);
         delete snap.streaming;
         delete snap.toolStatus;
+        syncVersion(snap);
         idbPut('msgs', snap).catch(function(){});
       }
     }
@@ -1239,11 +1268,12 @@ function contentFor(m){
   return parts;
 }
 
-function historyFor(conv){
+function historyFor(conv, excludeId){
   var list = state.msgs[conv.id] || [];
   var out = [];
   var web = !!effective(conv).web;
   list.forEach(function(m){
+    if(m.id === excludeId) return;
     if(m.error) return;
     if(m.role === 'user'){
       if(!m.content && !(m.images && m.images.length)) return;
@@ -1303,7 +1333,7 @@ function send(text, imgs){
   return generate();
 }
 
-function generate(){
+function generate(target){
   var conv = state.cur;
   if(!conv || state.streaming) return Promise.resolve();
   var e = effective(conv);
@@ -1312,10 +1342,17 @@ function generate(){
     toast('先填写 API Key');
     return Promise.resolve();
   }
-  var asst = { id: uid(), convId: conv.id, role: 'assistant', content: '', ts: now(), streaming: true };
-  state.msgs[conv.id] = state.msgs[conv.id] || [];
-  state.msgs[conv.id].push(asst);
-  renderChat();
+  var asst;
+  if(target){
+    asst = target;
+    asst.streaming = true;
+    renderChat();
+  } else {
+    asst = { id: uid(), convId: conv.id, role: 'assistant', content: '', ts: now(), streaming: true };
+    state.msgs[conv.id] = state.msgs[conv.id] || [];
+    state.msgs[conv.id].push(asst);
+    renderChat();
+  }
   state.streaming = true;
   state.abort = new AbortController();
   setSendState(true);
@@ -1346,6 +1383,7 @@ function generate(){
     var snap = Object.assign({}, asst);
     delete snap.streaming;
     delete snap.toolStatus;
+    syncVersion(snap);
     idbPut('msgs', snap).catch(function(){});
   }
   var onChunk = function(chunk){
@@ -1378,7 +1416,7 @@ function generate(){
     if(res.annotations && res.annotations.length) asst.annotations = res.annotations;
     saveStreaming();
   };
-  var hist = historyFor(conv);
+  var hist = historyFor(conv, target ? target.id : null);
 
   var p;
   if(e.provider === 'anthropic'){
@@ -1398,6 +1436,7 @@ function generate(){
     if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
     delete asst.streaming;
     delete asst.toolStatus;
+    syncVersion(asst);
     state.streaming = false;
     state.abort = null;
     setSendState(false);
@@ -1413,18 +1452,77 @@ function generate(){
   });
 }
 
+function snapshotVersion(m){
+  var v = { content: m.content || '', ts: m.ts || now() };
+  if(m.reasoning) v.reasoning = m.reasoning;
+  if(m.usage) v.usage = m.usage;
+  if(m.serverToolCalls) v.serverToolCalls = m.serverToolCalls;
+  if(m.annotations) v.annotations = m.annotations;
+  if(m.error) v.error = m.error;
+  return v;
+}
+
+function ensureVersions(m){
+  if(!m.versions || !m.versions.length){
+    m.versions = [snapshotVersion(m)];
+    m.vIndex = 0;
+  } else if(typeof m.vIndex !== 'number' || m.vIndex < 0 || m.vIndex >= m.versions.length){
+    m.vIndex = m.versions.length - 1;
+  }
+}
+
+/* 把当前实时字段同步进 versions[vIndex]，保证落盘/切换时版本内容一致 */
+function syncVersion(m){
+  if(!m.versions || !m.versions.length) return;
+  if(typeof m.vIndex !== 'number' || m.vIndex < 0 || m.vIndex >= m.versions.length){
+    m.vIndex = m.versions.length - 1;
+  }
+  var v = m.versions[m.vIndex];
+  if(!v) return;
+  v.content = m.content || '';
+  v.ts = m.ts;
+  if(m.reasoning) v.reasoning = m.reasoning; else delete v.reasoning;
+  if(m.usage) v.usage = m.usage; else delete v.usage;
+  if(m.serverToolCalls) v.serverToolCalls = m.serverToolCalls; else delete v.serverToolCalls;
+  if(m.annotations) v.annotations = m.annotations; else delete v.annotations;
+  if(m.error) v.error = m.error; else delete v.error;
+}
+
+function applyVersion(m, v){
+  m.content = v.content || '';
+  m.ts = v.ts || m.ts;
+  if(v.reasoning) m.reasoning = v.reasoning; else delete m.reasoning;
+  if(v.usage) m.usage = v.usage; else delete m.usage;
+  if(v.serverToolCalls) m.serverToolCalls = v.serverToolCalls; else delete m.serverToolCalls;
+  if(v.annotations) m.annotations = v.annotations; else delete m.annotations;
+  if(v.error) m.error = v.error; else delete m.error;
+}
+
+function switchVariant(m, dir){
+  if(!m || !m.versions || m.versions.length < 2) return;
+  if(state.streaming){ toast('生成中，先停止'); return; }
+  syncVersion(m);
+  var n = m.versions.length;
+  var idx = (m.vIndex || 0) + dir;
+  if(idx < 0) idx += n;
+  if(idx >= n) idx -= n;
+  m.vIndex = idx;
+  applyVersion(m, m.versions[idx]);
+  idbPut('msgs', m).catch(function(){});
+  var box = $('#messages');
+  var top = box ? box.scrollTop : 0;
+  renderChat();
+  if(box) box.scrollTop = top;
+  updateScrollBtns();
+}
+
 function retryMsg(mid){
   if(state.streaming || !state.cur) return;
+  var m = findMsg(mid);
+  if(!m || m.role !== 'assistant') return;
   var arr = state.msgs[state.cur.id] || [];
-  var i = -1;
-  for(var k = 0; k < arr.length; k++){
-    if(arr[k].id === mid){ i = k; break; }
-  }
-  if(i < 0) return;
-  arr.splice(i, 1);
-  idbDel('msgs', mid).catch(function(){});
-  renderChat();
-  generate();
+  if(arr[arr.length - 1] !== m){ toast('只能重试最后一条回答'); return; }
+  regenerate(m);
 }
 
 function findMsg(mid){
@@ -1471,12 +1569,15 @@ function openMsgActions(m){
 function regenerate(m){
   if(state.streaming || !state.cur) return;
   var arr = state.msgs[state.cur.id] || [];
-  var i = arr.indexOf(m);
-  if(i < 0) return;
-  arr.splice(i, 1);
-  idbDel('msgs', m.id).catch(function(){});
-  renderChat();
-  generate();
+  if(!arr.length || arr[arr.length - 1] !== m || m.role !== 'assistant') return;
+  ensureVersions(m);
+  syncVersion(m);
+  var v = { content: '', ts: now() };
+  m.versions.push(v);
+  m.vIndex = m.versions.length - 1;
+  applyVersion(m, v);
+  idbPut('msgs', m).catch(function(){});
+  generate(m);
 }
 
 function deleteMessage(m){
@@ -2529,6 +2630,12 @@ function bindEvents(){
   });
   $('#messages').addEventListener('click', function(e){
     if(state.suppressClick){ state.suppressClick = false; return; }
+    var vbtn = e.target.closest('[data-ver]');
+    if(vbtn){
+      var vm = findMsg(vbtn.getAttribute('data-ver'));
+      if(vm) switchVariant(vm, parseInt(vbtn.getAttribute('data-dir'), 10) || 0);
+      return;
+    }
     var im = e.target.closest('.msg.user img');
     if(im){
       var mm = findMsg(im.closest('.msg').getAttribute('data-mid'));
