@@ -24,6 +24,8 @@
 - 多助手：各自独立的系统提示词、temperature、top_p、思考档位、模型、Base URL、接口、max_tokens、stop、联网默认值。
 - 会话创建时对助手参数做**快照**，之后改助手不影响已建会话；单会话还能再覆盖参数。
 - 侧栏按「置顶 / 文件夹 / 助手」分组，支持搜索标题、重命名、置顶、移动文件夹、删除、清空消息、导出 Markdown。
+- 空会话不落库：离开、新建、刷新时自动清理「没有消息也没有草稿」的会话；有草稿的空会话保留。
+- 抽屉助手区可直接「✎ 编辑」和「＋ 新建助手」，不必进设置；行内「＋」仍是开始新对话。
 - 按会话保存输入草稿（只存文字，不含附件）。
 
 ### 生成参数与模型
@@ -46,6 +48,7 @@
 - 设置、助手、草稿在 `localStorage`；会话与消息在 IndexedDB。
 - JSON 全量备份 / 恢复（系统分享面板，失败回退下载）；备份不含 API Key。
 - 导入先校验再用单事务原子替换：坏文件或写入失败会回滚，不清空原有数据。
+- 设置里可「清空所有会话」（保留 API Key 与助手）；「清空本机数据」会连设置一起删。
 - 单会话导出 Markdown（图片用占位，思考用引用块，联网带来源链接）。
 - 浅色 / 深色 / 跟随系统；`theme-color` 与 iOS 状态栏样式同步。
 
@@ -103,11 +106,11 @@ index.html
 | 历史组装 | `contentFor(message)`、`historyFor(conv)` |
 | 请求 | `streamOpenAI`、`streamAnthropic`、`readSSE`、`httpErr` |
 | 渲染 | `msgEl`、`renderChat`、`paintStream`、`msgElById`、`md` / `inlineMd` |
-| 发送 | `onSendClick`、`send`、`generate`（含 `schedulePaint` / `saveStreaming`）、`retryMsg`、`regenerate` |
-| 会话 | `openConv`、`newConv`、`deleteConv`、`clearMessages` |
+| 发送 | `onSendClick`、`send`、`generate`（含 `schedulePaint` / `saveStreaming`）、`retryMsg`、`regenerate`、`waitIdle` |
+| 会话 | `openConv`、`newConv`、`deleteConv`、`clearMessages`、`isEmptyConv` / `pruneConv` / `pruneEmptyConvs` |
 | 面板 | `openSheet` / `closeSheet`、`ask`、`confirmModal`、`openSettings`、`openAssistant`、`openParams`、`openConvActions` |
 | 持久化 | `idbPut` / `idbAll` / `idbDel` / `idbClear`、`idbReplaceAll`、`removeConvDB`、`flushStreaming` |
-| 备份 | `parseBackup`、`exportData` / `importData`、`exportMarkdown`、`saveBlob` |
+| 备份 | `parseBackup`、`exportData` / `importData`、`clearAllChats`、`exportMarkdown`、`saveBlob` |
 | 输入 | `growInput`、`flushDraft`、`compressImage`、`renderAttach` |
 | 事件 | `bindEvents`、`bindLongPress` |
 | 启动 | `boot`、`syncViewport`、`applyTheme` |
@@ -249,6 +252,10 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 - 流式持久化：流中途直接离开页面，重载后部分回复仍在，且不显示成生成中。
 - 长按图片只弹操作菜单、普通点击仍打开灯箱；来源链接只保留 `https?://`。
 - 纯函数用例覆盖 `parseBackup` / `safeUrl`（16 条）。
+- 空会话生命周期：新建/切换/刷新后清理，有草稿的空会话保留并在重载后恢复。
+- 助手入口：抽屉内 `✎` 编辑、`＋` 新建助手；空状态与助手选择面板同样可新建；保存不会误建会话。
+- 流错误：流内 `{"error":...}` 与非 SSE 200 响应会显性报错，不再产出空回复。
+- 流式中删除会话：刷新后不会复活；「清空所有会话」保留 API Key 与助手。
 - 待补：真机 Safari 全链路（添加照片、联网、长按、深浅色、键盘）。
 
 ---
@@ -266,6 +273,14 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 - Anthropic 通道未接 `thinking` 块、tool_use、usage 展示。
 - 联网、thinking 的开关只对 DeepSeek 展示。
 - 无成本估算；只有 token usage。
+
+**与官方 `deepseek-ai/chat-demo` 的主要差距（2026-12-13 对照自检）**
+- 无消息分支/版本切换：重新生成会替换当前回答；官方保留旧回答并可切换。
+- 未接 Files API：图片压成 JPEG 内联（最多 6 张）；官方上传原件、支持文档与粘贴/拖拽。
+- 无服务端自动标题、`latest_reminder`、`safety_check`，也没有会话摘要与按需加载（本项目启动时全量读入）。
+- 导入导出为 JSON；官方为 ZIP v3 + 暂存区校验 + 消息树。
+- 无 i18n、语音输入/朗读、KaTeX/Mermaid、完整 Markdown。
+- 协议：官方走 `deepseek.com/anthropic/v1/messages`；本项目默认 OpenAI 兼容 `/chat/completions`，Anthropic 通道未接 thinking/tools/usage。
 
 **候选下一步**
 - `title: {enabled:true}` 自动标题。
@@ -295,7 +310,7 @@ node -e "const fs=require('fs');const h=fs.readFileSync('index.html','utf8');con
 
 ```
 ios-chat-harness/
-├─ index.html   # 应用本体（约 2520 行 / 95 KB）
+├─ index.html   # 应用本体（约 2646 行 / 100 KB）
 └─ README.md    # 本文件
 ```
 

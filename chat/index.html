@@ -136,6 +136,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}
 .assist-row{display:flex;align-items:center;gap:10px;padding:9px 14px}
 .assist-row:active{background:var(--panel)}
 .assist-row .grow{flex:1;min-width:0}
+.add-row .aname{color:var(--muted)}
 .aname{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .asub{font-size:11px;color:var(--muted);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .plus{color:var(--muted);font-size:18px;width:28px;text-align:center;flex:0 0 auto}
@@ -686,9 +687,14 @@ function renderDrawer(){
         '<div class="aname">' + esc(a.name) + '</div>' +
         '<div class="asub">T ' + esc(a.temperature) + ' · P ' + esc(a.top_p) + (a.model ? ' · ' + esc(a.model) : '') + '</div>' +
       '</div>' +
+      '<button class="dots" data-edit-asst="' + esc(a.id) + '" aria-label="编辑助手">✎</button>' +
       '<span class="plus">＋</span>' +
     '</div>';
   });
+  h += '<div class="assist-row add-row" data-newasst>' +
+    '<span class="plus">＋</span>' +
+    '<div class="grow"><div class="aname">新建助手</div></div>' +
+  '</div>';
 
   if(pinned.length){
     h += '<div class="group-label">置顶</div>' + pinned.map(row).join('');
@@ -720,10 +726,14 @@ function renderEmpty(){
   }).join('');
   var s = state.settings.apiKey ? '' :
     '<button class="btn primary" id="emptySet">设置 API Key</button>';
+  var add = '<button class="startbtn" data-newasst>' +
+    '<span class="avatar">＋</span>' +
+    '<span class="grow">新建助手</span>' +
+  '</button>';
   $('#empty').innerHTML =
     '<div class="empty-title">Chat</div>' +
     '<p class="empty-sub">本地存储 · 直连模型 API</p>' +
-    '<div class="empty-actions">' + btns + '</div>' + s;
+    '<div class="empty-actions">' + btns + add + '</div>' + s;
 }
 
 function showEmpty(){
@@ -1092,6 +1102,37 @@ function showLightbox(url){
 
 /* ---------- conversation ---------- */
 
+/* 空会话（没有消息、也没有草稿）视为临时对象，离开时清理，避免侧栏堆积 */
+function isEmptyConv(c){
+  if(!c) return false;
+  var list = state.msgs[c.id];
+  if(list && list.length) return false;
+  var d = state.drafts[c.id];
+  return !(d && String(d).trim());
+}
+
+function pruneConv(c){
+  if(!c) return;
+  state.convs = state.convs.filter(function(x){ return x.id !== c.id; });
+  delete state.msgs[c.id];
+  clearDraft(c.id);
+  removeConvDB(c.id).catch(function(e){ console.error(e); });
+}
+
+function pruneEmptyConvs(){
+  var keep = [], dead = [];
+  state.convs.forEach(function(c){
+    if(isEmptyConv(c)) dead.push(c); else keep.push(c);
+  });
+  if(!dead.length) return;
+  state.convs = keep;
+  dead.forEach(function(c){
+    delete state.msgs[c.id];
+    clearDraft(c.id);
+    removeConvDB(c.id).catch(function(){});
+  });
+}
+
 function openConv(id, initial){
   var c = null;
   for(var i = 0; i < state.convs.length; i++){
@@ -1107,7 +1148,9 @@ function openConv(id, initial){
     return;
   }
   if(state.streaming) stopStream();
+  var prev = state.cur;
   flushDraft();
+  if(prev && prev.id !== c.id && isEmptyConv(prev)) pruneConv(prev);
   state.cur = c;
   $('#thinkPanel').hidden = true;
   $('#thinkBtn').setAttribute('aria-expanded', 'false');
@@ -1130,6 +1173,13 @@ function newConv(assistantId){
   }
   if(!a) a = state.assistants[0];
   if(!a){ openAssistant(null); return; }
+  if(state.cur){
+    flushDraft();
+    if(isEmptyConv(state.cur)){
+      pruneConv(state.cur);
+      state.cur = null;
+    }
+  }
   var t = now();
   var c = {
     id: uid(), assistantId: a.id, title: '新会话',
@@ -1155,7 +1205,9 @@ function newConv(assistantId){
 }
 
 function deleteConv(c){
-  return removeConvDB(c.id).catch(function(e){ console.error(e); }).then(function(){
+  if(state.cur && state.cur.id === c.id && state.streaming) stopStream();
+  var wait = (state.cur && state.cur.id === c.id) ? waitIdle() : Promise.resolve();
+  return wait.then(function(){ return removeConvDB(c.id); }).catch(function(e){ console.error(e); }).then(function(){
     state.convs = state.convs.filter(function(x){ return x.id !== c.id; });
     delete state.msgs[c.id];
     clearDraft(c.id);
@@ -1213,6 +1265,16 @@ function stopStream(){
   if(state.abort){
     try{ state.abort.abort(); }catch(e){}
   }
+}
+
+/* 等当前流收尾（finalize 会落盘并复位 streaming），再删除/替换数据，避免收尾把已删会话写回 */
+function waitIdle(){
+  return new Promise(function(resolve){
+    (function poll(){
+      if(!state.streaming) resolve();
+      else setTimeout(poll, 50);
+    })();
+  });
 }
 
 function send(text, imgs){
@@ -1342,8 +1404,10 @@ function generate(){
     if((state.msgs[conv.id] || []).indexOf(asst) >= 0){
       idbPut('msgs', asst).catch(function(err){ console.error(err); });
     }
-    conv.updatedAt = now();
-    idbPut('convs', conv).catch(function(err){ console.error(err); });
+    if(state.convs.indexOf(conv) >= 0){
+      conv.updatedAt = now();
+      idbPut('convs', conv).catch(function(err){ console.error(err); });
+    }
     if(state.cur && state.cur.id === conv.id) renderChat();
     renderDrawer();
   });
@@ -1474,18 +1538,41 @@ function bindLongPress(){
 function clearMessages(c){
   if(!c) return;
   if(state.streaming) stopStream();
-  var list = (state.msgs[c.id] || []).slice();
-  var chain = Promise.resolve();
-  list.forEach(function(m){
-    chain = chain.then(function(){ return idbDel('msgs', m.id).catch(function(){}); });
+  var wait = (state.cur && state.cur.id === c.id) ? waitIdle() : Promise.resolve();
+  return wait.then(function(){
+    var list = (state.msgs[c.id] || []).slice();
+    var chain = Promise.resolve();
+    list.forEach(function(m){
+      chain = chain.then(function(){ return idbDel('msgs', m.id).catch(function(){}); });
+    });
+    return chain.then(function(){
+      state.msgs[c.id] = [];
+      if(state.convs.indexOf(c) >= 0){
+        c.updatedAt = now();
+        idbPut('convs', c).catch(function(){});
+      }
+      if(state.cur && state.cur.id === c.id) renderChat();
+      renderDrawer();
+      toast('已清空');
+    });
   });
-  return chain.then(function(){
-    state.msgs[c.id] = [];
-    c.updatedAt = now();
-    idbPut('convs', c).catch(function(){});
-    if(state.cur && state.cur.id === c.id) renderChat();
-    renderDrawer();
-    toast('已清空');
+}
+
+/* 清空会话但保留 API Key、助手与设置；先等流收尾，避免收尾写回已清空的会话 */
+function clearAllChats(){
+  if(state.streaming) stopStream();
+  return waitIdle().then(function(){ return idbClear(); }).then(function(){
+    state.convs = [];
+    state.msgs = {};
+    state.drafts = {};
+    LS.del('ch.drafts');
+    state.cur = null;
+    state.attach = [];
+    closeSheet();
+    showEmpty();
+    toast('已清空所有会话');
+  }).catch(function(e){
+    toast('清空失败：' + ((e && e.message) || e));
   });
 }
 
@@ -1632,25 +1719,35 @@ function streamOpenAI(e, hist, signal, onChunk, onReasoning, onUsage, onToolEven
         }
         if(msg.reasoning_content && onReasoning) onReasoning(msg.reasoning_content);
         if(msg.content) onChunk(msg.content);
-        if(!msg.content && !msg.reasoning_content) throw new Error('响应为空');
+        if(!msg.content && !msg.reasoning_content && !(msg.server_tool_calls && msg.server_tool_calls.length) && !(msg.annotations && msg.annotations.length)){
+          throw new Error('响应为空');
+        }
       });
     }
+    var sawData = false, sawContent = false;
     return readSSE(res, function(data){
       if(data === '[DONE]') return;
-      try{
-        var j = JSON.parse(data);
-        if(j.usage && onUsage) onUsage(j.usage);
-        var choice = (j.choices && j.choices[0]) || null;
-        var d = (choice && choice.delta) || {};
-        var ev = (choice && choice.server_tool_event) || d.server_tool_event;
-        if(ev && onToolEvent) onToolEvent(ev);
-        if(((d.server_tool_calls && d.server_tool_calls.length) || (d.annotations && d.annotations.length)) && onToolResult){
-          onToolResult({ serverToolCalls: d.server_tool_calls || null, annotations: d.annotations || null });
-        }
-        if(d.reasoning_content && onReasoning) onReasoning(d.reasoning_content);
-        var c = d.content || (choice && choice.text) || '';
-        if(c) onChunk(c);
-      }catch(err){}
+      var j;
+      try{ j = JSON.parse(data); }
+      catch(err){ return; }
+      sawData = true;
+      if(j.error && j.error.message) throw new Error(j.error.message);
+      if(j.type === 'error') throw new Error((j.error && j.error.message) || 'API 错误');
+      if(j.usage && onUsage) onUsage(j.usage);
+      var choice = (j.choices && j.choices[0]) || null;
+      var d = (choice && choice.delta) || {};
+      var ev = (choice && choice.server_tool_event) || d.server_tool_event;
+      if(ev && onToolEvent){ sawContent = true; onToolEvent(ev); }
+      if(((d.server_tool_calls && d.server_tool_calls.length) || (d.annotations && d.annotations.length)) && onToolResult){
+        sawContent = true;
+        onToolResult({ serverToolCalls: d.server_tool_calls || null, annotations: d.annotations || null });
+      }
+      if(d.reasoning_content && onReasoning){ sawContent = true; onReasoning(d.reasoning_content); }
+      var c = d.content || (choice && choice.text) || '';
+      if(c){ sawContent = true; onChunk(c); }
+    }).then(function(){
+      if(!sawData) throw new Error('响应不是 SSE（检查 Base URL）');
+      if(!sawContent) throw new Error('响应为空');
     });
   });
 }
@@ -1704,14 +1801,21 @@ function streamAnthropic(e, hist, signal, onChunk){
         onChunk(c);
       });
     }
+    var sawData = false, sawText = false;
     return readSSE(res, function(data){
       var j;
       try{ j = JSON.parse(data); }catch(err){ return; }
+      sawData = true;
+      if(j.error && j.error.message) throw new Error(j.error.message);
       if(j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta' && j.delta.text){
+        sawText = true;
         onChunk(j.delta.text);
       } else if(j.type === 'error'){
         throw new Error((j.error && j.error.message) || 'API 错误');
       }
+    }).then(function(){
+      if(!sawData) throw new Error('响应不是 SSE（检查 Base URL）');
+      if(!sawText) throw new Error('响应为空');
     });
   });
 }
@@ -1837,6 +1941,7 @@ function openSettings(){
         '<button class="btn grow" data-export>导出备份</button>' +
         '<button class="btn grow" data-import>导入备份</button>' +
       '</div>' +
+      '<button class="btn block" data-clearchats>清空所有会话</button>' +
       '<button class="btn danger block" data-wipe>清空本机数据</button>' +
       '<p class="hint">会话与设置只存在这台设备的浏览器里。换手机、换域名或清除网站数据都会丢失，建议定期导出备份。备份文件不包含 API Key。</p>' +
       '<input type="file" id="fileImport" accept=".json,application/json" hidden>' +
@@ -1904,6 +2009,12 @@ function openSettings(){
     if(e.target.closest('[data-assistants]')){ openAssistants(); return; }
     if(e.target.closest('[data-export]')){ exportData(); return; }
     if(e.target.closest('[data-import]')){ $('#fileImport').click(); return; }
+    if(e.target.closest('[data-clearchats]')){
+      confirmModal('清空所有会话和草稿？API Key 与助手设置会保留。此操作不可撤销。').then(function(ok){
+        if(ok) clearAllChats();
+      });
+      return;
+    }
     if(e.target.closest('[data-wipe]')){
       confirmModal('清空所有会话、助手和设置？此操作不可撤销。').then(function(ok){
         if(!ok) return;
@@ -2029,6 +2140,7 @@ function openAssistant(id){
       else state.assistants.push(obj);
       LS.set('ch.assistants', state.assistants);
       renderDrawer();
+      renderEmpty();
       closeSheet();
       toast('已保存');
       return;
@@ -2040,6 +2152,7 @@ function openAssistant(id){
         state.assistants = state.assistants.filter(function(x){ return x.id !== a.id; });
         LS.set('ch.assistants', state.assistants);
         renderDrawer();
+        renderEmpty();
         openAssistants();
         toast('已删除');
       });
@@ -2181,11 +2294,16 @@ function newConvSheet(){
       '<span class="chev">›</span>' +
     '</button>';
   }).join('');
+  rows += '<button class="listbtn" data-newasst>' +
+    '<span class="avatar">＋</span>' +
+    '<span class="grow" style="text-align:left"><span class="aname" style="display:block">新建助手</span></span>' +
+  '</button>';
   openSheet(
     '<div class="sheet-head"><h2>用哪个助手开始</h2><button class="btn" data-close>取消</button></div>' +
     '<div class="sheet-body"><div class="list">' + rows + '</div></div>'
   );
   $('#sheet').onclick = function(e){
+    if(e.target.closest('[data-newasst]')){ closeSheet(); openAssistant(null); return; }
     var b = e.target.closest('[data-aid]');
     if(b){ closeSheet(); newConv(b.dataset.aid); }
   };
@@ -2254,7 +2372,8 @@ function importData(file){
     catch(e){ toast(e.message || '备份格式不对'); return; }
     return confirmModal('导入会覆盖本机现有的会话和助手，继续？').then(function(ok){
       if(!ok) return;
-      return idbReplaceAll(pack.convs, pack.msgs).then(function(){
+      if(state.streaming) stopStream();
+      return waitIdle().then(function(){ return idbReplaceAll(pack.convs, pack.msgs); }).then(function(){
         if(pack.assistants.length){
           state.assistants = pack.assistants;
           LS.set('ch.assistants', state.assistants);
@@ -2274,6 +2393,7 @@ function importData(file){
           state.msgs[m.convId].push(m);
         });
         state.convs.forEach(function(c){ if(!state.msgs[c.id]) state.msgs[c.id] = []; });
+        pruneEmptyConvs();
         state.cur = null;
         closeSheet();
         renderDrawer();
@@ -2428,6 +2548,9 @@ function bindEvents(){
   });
   bindLongPress();
   $('#drawer').addEventListener('click', function(e){
+    var edit = e.target.closest('[data-edit-asst]');
+    if(edit){ openAssistant(edit.getAttribute('data-edit-asst')); return; }
+    if(e.target.closest('[data-newasst]')){ openAssistant(null); return; }
     var more = e.target.closest('[data-more]');
     if(more){
       var c = null;
@@ -2443,6 +2566,7 @@ function bindEvents(){
     if(a){ closeDrawer(); newConv(a.dataset.asst); return; }
   });
   $('#empty').addEventListener('click', function(e){
+    if(e.target.closest('[data-newasst]')){ openAssistant(null); return; }
     var a = e.target.closest('[data-asst]');
     if(a){ newConv(a.dataset.asst); return; }
     if(e.target.closest('#emptySet')) openSettings();
@@ -2488,6 +2612,7 @@ function boot(){
     state.convs = res[0].sort(function(a, b){ return b.updatedAt - a.updatedAt; });
     var groups = {};
     res[1].forEach(function(m){
+      if(m && m.streaming){ delete m.streaming; delete m.toolStatus; }
       if(!groups[m.convId]) groups[m.convId] = [];
       groups[m.convId].push(m);
     });
@@ -2497,6 +2622,7 @@ function boot(){
     state.convs.forEach(function(c){
       state.msgs[c.id] = groups[c.id] || [];
     });
+    pruneEmptyConvs();
     renderDrawer();
     if(state.convs.length) openConv(state.convs[0].id, true);
     else showEmpty();
