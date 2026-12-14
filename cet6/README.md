@@ -1,12 +1,14 @@
 # CET-6 六级单词表 · 交互版
 
 把 `../data/cet6.json` 的 6,093 词做成**双击就能用**的单词表：检索、按层筛选、逐词标记、生词本、间隔复习、进度统计，
-全部离线、零依赖、零构建。四级版（`../../Vocabulary-of-CET-4-master/web`）的同一套交互，数据换成六级。
+零依赖、零构建；本地双击与单文件版完全离线，静态托管版按需加载详情。四级版
+（`../../Vocabulary-of-CET-4-master/web`）用同一套交互，数据换成六级。
 
 ```
 web/
 ├── index.html                 # 全部界面（HTML + CSS + JS 内联），双击即开
-├── data/words.js              # 由 ../data/cet6.json 生成（勿手改）
+├── data/core.js               # 首屏核心词库（由 ../data/cet6.json 生成，勿手改）
+├── data/details/A–Z.js        # 按首字母拆分的详情分片（按需加载，勿手改）
 ├── dist/cet6-standalone.html  # 单文件版（构建产物）
 ├── tools/build-standalone.mjs # 打包成单文件
 └── README.md
@@ -14,7 +16,9 @@ web/
 
 ## 打开
 
-直接双击 `index.html`，或起个静态服务。数据用 `<script src="data/words.js">` 加载，`file://` 下也能跑。
+直接双击 `index.html`，或起个静态服务。首屏用 `<script src="data/core.js">` 加载核心词库；
+打开词条详情或进入学习/复习卡时，再加载对应的 `data/details/<首字母>.js` 分片。分片同样走 `<script>`，
+所以 `file://` 下也能跑。
 
 > 学习进度存在浏览器 localStorage，按网址隔离：`file://` 打开和 `http://127.0.0.1` 打开是两份互不相通的进度。
 > 需要搬动用菜单「导出学习进度 / 导入学习进度」。
@@ -51,11 +55,11 @@ web/
 ## 单文件版（拷到手机用）
 
 ```bash
-node web/tools/build-standalone.mjs                       # → web/dist/cet6-standalone.html（约 8.3 MB）；在仓库根目录运行
+node web/tools/build-standalone.mjs                       # → web/dist/cet6-standalone.html（约 8.2 MB）；在仓库根目录运行
 node web/tools/build-standalone.mjs --progress 进度.json   # 顺带把现有进度烧进文件
 ```
 
-- 词库内联进 HTML，**零外部请求**；
+- 核心词库与全部详情分片内联进 HTML，**零外部请求**；
 - `--progress` 的种子只在「该设备还没有任何进度」时导入一次，不会覆盖手机上的新记录；
 - 手机：把 html 传过去 → Chrome 打开 → 菜单「添加到主屏幕」；
 - iOS Safari 不能打开本地 HTML（用局域网或静态托管）；Android 建议在 Chrome 地址栏直接输 `file:///sdcard/Download/xxx.html`。
@@ -85,7 +89,8 @@ node web/tools/build-standalone.mjs --progress 进度.json   # 顺带把现有�
 ## 词库从哪来
 
 `node ../tools/build-cet6.mjs` 校验 `../source/` 并生成 `../data/cet6.json`（派生字段 + 一致性检查），
-再 `node ../tools/build-web-data.mjs` 生成 `data/words.js`（只留页面要用的字段，短语留 20、例句留 3）。
+再在仓库根目录运行 `node tools/build-web-data.mjs`，生成 `data/core.js` 与 `data/details/A–Z.js`：
+核心词库只保留浏览、搜索、筛选与进度所需字段，详情分片保留短语（最多 20）、例句（最多 3）等扩展内容。
 
 数据口径、补全规则与整理规则见 [`../docs/DATA.md`](../docs/DATA.md)，构建链路见
 [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，来源与许可见
@@ -93,10 +98,11 @@ node web/tools/build-standalone.mjs --progress 进度.json   # 顺带把现有�
 
 ## 部署
 
-**静态托管（在线试用）**：把本目录（`web/`）作为站点根上传即可，词库走相对路径 `data/words.js`。
+**静态托管（在线试用）**：把本目录（`web/`）作为站点根上传即可。首屏加载 `data/core.js`，
+详情按首字母加载 `data/details/<字母>.js`，不要把 `data/` 拆散或改名。
 
 - GitHub Pages：目录里放一个空的 `.nojekyll`，Pages 源选该目录；`dist/cet6-standalone.html` 也会一并可访问。
-- 任意静态托管（对象存储 / Nginx）：把 `index.html` 与 `data/words.js` 放在同一目录下。
+- 任意静态托管（对象存储 / Nginx）：把 `index.html` 与完整的 `data/` 目录放在同一目录下。
 - 不需要任何服务端逻辑，也不需要构建步骤。
 
 **单文件分发**：直接把 `dist/cet6-standalone.html` 发出去，词库已内联，零外部请求。
@@ -107,6 +113,8 @@ node web/tools/build-standalone.mjs --progress 进度.json   # 顺带把现有�
 
 ## 隐私
 
-- 不发起任何网络请求：无 CDN、无字体、无外部 API、无统计脚本；断网可用。
+- 无 CDN、无字体、无外部 API、无统计脚本、无遥测；`file://` 双击版和单文件版不发起任何网络请求，断网可用。
+- 静态托管版首次只加载 `index.html` 与 `data/core.js`；打开详情或学习卡时只加载对应字母的详情分片，
+  已加载分片在本次会话中复用。
 - 无账号、无跟踪、无遥测。
 - 进度 / 设置 / 抽查记录只写本机 `localStorage`（`cet6:*`），可用「导出学习进度」与「导出 CSV」随时带走。

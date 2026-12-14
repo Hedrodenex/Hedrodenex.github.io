@@ -1,0 +1,3 @@
+/* 自动生成，请勿手改。重新生成: node tools/build-web-data.mjs */
+window.CET6_DETAIL_SHARDS = window.CET6_DETAIL_SHARDS || {};
+window.CET6_DETAIL_SHARDS["X"] = {"schema":2,"version":"cet6-6093-3mgbl4","letter":"X","words":{"xerox":{"sensesSrc":["kb"],"exam":{"en":"Could you xerox this letter, please?","zh":"请复印一下这封信好吗？"},"root":"近: photoprint · 短语: fuji xerox","enDef":"v. copy a document using a xerographic photocopier; n. a xerographic copy of a document.","confusable":[["hero","形"],["bewilder","义"]],"phrases":[{"phrase":"fuji xerox","translation":"富士施乐（复印机公司）"}],"sentences":[{"en":"Could you xerox this letter, please?","zh":"请复印一下这封信好吗？"}]}}};

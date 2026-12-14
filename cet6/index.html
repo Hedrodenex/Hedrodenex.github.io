@@ -1030,7 +1030,7 @@ kbd {
   <div class="inner" id="about-inner"></div>
 </dialog>
 
-<script src="data/words.js"></script>
+<script src="data/core.js"></script>
 <script>
 (function () {
   'use strict';
@@ -1125,9 +1125,9 @@ kbd {
   }
 
   /* ================= 数据 ================= */
-  const BUILTIN = window.CET6_DATA;
-  if (!BUILTIN || !Array.isArray(BUILTIN.words) || !BUILTIN.words.length) {
-    document.body.innerHTML = '<p class="fatal">未找到 data/words.js。<br>请先运行 <code>node tools/build-cet6.mjs</code> 与 <code>node tools/build-web-data.mjs</code> 生成词库。</p>';
+  const CORE = window.CET6_CORE;
+  if (!CORE || !Array.isArray(CORE.words) || !CORE.words.length) {
+    document.body.innerHTML = '<p class="fatal">未找到 data/core.js。<br>请先运行 <code>node tools/build-cet6.mjs</code> 与 <code>node tools/build-web-data.mjs</code> 生成词库。</p>';
     return;
   }
 
@@ -1196,6 +1196,10 @@ kbd {
     collocations: (c) => typeof c === 'string' && !!c.trim(),
     confusable: (pair) => Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && !!pair[0].trim(),
   };
+  const DETAIL_FIELDS = [
+    'phonetic_all', 'sensesSrc', 'exam', 'root', 'enDef',
+    'confusable', 'collocations', 'phrases', 'sentences',
+  ];
   function pickExtras(raw, senses) {
     const out = {};
     for (const k of PASS_FIELDS) if (raw && raw[k] !== undefined) out[k] = raw[k];
@@ -1221,10 +1225,10 @@ kbd {
     out.scope = raw && ['wordbook', 'syllabus', 'extended'].includes(raw.scope)
       ? raw.scope
       : (raw && raw.inWordbook === false ? 'syllabus' : 'wordbook');
-    // 义项来源：导入的旧数据没有就填中性值，别让详情面板空着
-    out.sensesSrc = Array.isArray(raw?.sensesSrc) && raw.sensesSrc.length === senses.length
-      ? raw.sensesSrc.slice()
-      : senses.map(() => 'kb');
+    // 义项来源：只有导入数据明确提供时才写入，避免覆盖内置分片里的来源标注
+    if (Array.isArray(raw?.sensesSrc) && raw.sensesSrc.length === senses.length) {
+      out.sensesSrc = raw.sensesSrc.slice();
+    }
     return out;
   }
 
@@ -1237,6 +1241,8 @@ kbd {
       return 'added';
     }
     if (!old.phonetic && w.phonetic) { old.phonetic = w.phonetic; old.phonetic_raw = w.phonetic_raw; }
+    // 导入词条里明确提供的详情字段优先，稍后加载内置分片时不再覆盖它们
+    for (const key of DETAIL_FIELDS) if (w[key] !== undefined) old[key] = w[key];
     let changed = false;
     for (const s of w.senses) if (!old.senses.includes(s)) { old.senses.push(s); changed = true; }
     if (changed) {
@@ -1246,7 +1252,12 @@ kbd {
     return changed ? 'updated' : 'same';
   }
 
-  const DATA = { ...BUILTIN, words: BUILTIN.words.slice() };
+  const hydrateCoreWord = (w) => {
+    const senses = Array.isArray(w.senses) ? w.senses.slice() : [];
+    const pos = Array.isArray(w.pos) ? w.pos.slice() : [];
+    return { ...w, senses, pos, mean: w.mean ?? senses.join('；') };
+  };
+  const DATA = { ...CORE, words: CORE.words.map(hydrateCoreWord) };
   const byId = new Map(DATA.words.map((w) => [w.id, w]));
 
   // 本地词库覆盖（应用内导入后保存下来的增量）
@@ -1266,6 +1277,82 @@ kbd {
   DATA.count = DATA.words.length;
 
   let isOverridden = !!(override && Array.isArray(override.words) && override.words.length);
+
+  /* ================= 详情分片（按需加载） ================= */
+  const detailLetter = (w) => {
+    const c = String(w.initial || w.word || '').trim().charAt(0).toUpperCase();
+    return /^[A-Z]$/.test(c) ? c : '_';
+  };
+  const detailsComplete = !!window.CET6_DETAILS_COMPLETE;
+  const detailLoaded = new Set();
+  const detailInflight = new Map();
+
+  function mergeDetailShard(letter, payload) {
+    if (!payload || payload.schema !== DATA.schema || payload.version !== DATA.version ||
+        payload.letter !== letter || !isPlainObj(payload.words)) {
+      throw new Error(`详情分片 ${letter} 与当前词库版本不匹配`);
+    }
+    for (const [id, extra] of Object.entries(payload.words)) {
+      const w = byId.get(id);
+      if (!w || !isPlainObj(extra)) continue;
+      for (const key of DETAIL_FIELDS) {
+        if (extra[key] !== undefined && w[key] === undefined) w[key] = extra[key];
+      }
+    }
+    detailLoaded.add(letter);
+  }
+
+  function hasDetails(w) {
+    return detailsComplete || detailLoaded.has(detailLetter(w));
+  }
+
+  function loadDetailShard(letter) {
+    if (detailsComplete || detailLoaded.has(letter)) return Promise.resolve();
+    if (detailInflight.has(letter)) return detailInflight.get(letter);
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      const base = `data/details/${letter}.js`;
+      script.src = location.protocol === 'file:' ? base : `${base}?v=${encodeURIComponent(DATA.version)}`;
+      script.async = true;
+      script.onload = () => {
+        detailInflight.delete(letter);
+        try {
+          const payload = (window.CET6_DETAIL_SHARDS || {})[letter];
+          if (!payload) throw new Error(`详情分片 ${letter} 未注册`);
+          mergeDetailShard(letter, payload);
+          resolve();
+        } catch (err) {
+          script.remove();
+          reject(err);
+        }
+      };
+      script.onerror = () => {
+        detailInflight.delete(letter);
+        script.remove();
+        reject(new Error(`详情分片 ${letter} 加载失败`));
+      };
+      document.head.appendChild(script);
+    });
+    detailInflight.set(letter, promise);
+    return promise;
+  }
+
+  function ensureDetails(items) {
+    const list = Array.isArray(items) ? items : [items];
+    const letters = new Set();
+    for (const item of list) {
+      const w = typeof item === 'string' ? byId.get(item) : item;
+      if (w && !hasDetails(w)) letters.add(detailLetter(w));
+    }
+    if (!letters.size) return Promise.resolve();
+    return Promise.all([...letters].map(loadDetailShard)).then(() => undefined);
+  }
+
+  if (detailsComplete) {
+    for (const [letter, payload] of Object.entries(window.CET6_DETAIL_SHARDS || {})) {
+      mergeDetailShard(letter, payload);
+    }
+  }
 
   /* ================= 进度 / 设置 ================= */
   const P = lsGet(KEY.progress, null) || { schema: 1, words: {}, daily: {} };
@@ -1843,18 +1930,24 @@ kbd {
   /* ================= 词条详情 ================= */
   const SRC_LABEL = { kb: '词书', kb4: '四级补', wcx: '辅源', manual: '校订' };
   const SCOPE_LABEL = { wordbook: '六级词书', syllabus: '考纲补充', extended: '拓展进阶' };
+  let detailSeq = 0;
+  let detailRetryWord = null;
 
-  function openDetail(w) {
-    const parts = [];
+  function detailHeadHTML(w) {
     const { us, uk } = phonVariantList(w);
     const fmtPhon = (p) => `/${p}/`;
     const usPhon = us.length ? `美 ${us.map((p) => esc(fmtPhon(p))).join(' ')}` : '—';
     const showUk = uk.length && !(uk.length === 1 && us.length === 1 && uk[0] === us[0]);
     const ukPhon = showUk ? `<span class="dt-phon">英 ${uk.map((p) => esc(fmtPhon(p))).join(' ')}</span>` : '';
-    parts.push('<div class="dt-head">' +
+    return '<div class="dt-head">' +
       `<b class="dt-word">${esc(w.word)}</b>` +
       `<span class="dt-phon">${usPhon}</span>${ukPhon}` +
-      '<button class="dt-x" data-act="dt-close" aria-label="关闭">✕</button></div>');
+      '<button class="dt-x" data-act="dt-close" aria-label="关闭">✕</button></div>';
+  }
+
+  function detailHTML(w) {
+    const parts = [];
+    const { us, uk } = phonVariantList(w);
 
     const pills = [];
     pills.push(`<span class="dt-pill ${w.scope === 'syllabus' ? 'syl' : w.scope === 'extended' ? 'ext' : 'kb'}">${SCOPE_LABEL[w.scope] || '六级词书'}</span>`);
@@ -1903,14 +1996,38 @@ kbd {
       parts.push(`<div class="dt-sec"><b>搭配</b><ul class="dt-list">${
         w.collocations.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`);
     }
+    return detailHeadHTML(w) + parts.join('');
+  }
 
-    $('#dt-inner').innerHTML = parts.join('');
+  function detailMessageHTML(w, message, retry) {
+    return detailHeadHTML(w) +
+      `<div class="dt-sec dt-muted">${esc(message)}${retry ? ' <button class="linkbtn" data-act="dt-retry">重试</button>' : ''}</div>`;
+  }
+
+  async function openDetail(w) {
+    const seq = ++detailSeq;
+    detailRetryWord = w;
     const dlg = $('#dlg-detail');
-    if (typeof dlg.showModal === 'function') dlg.showModal();
-    else dlg.setAttribute('open', '');
+    const isOpen = () => dlg.open || dlg.hasAttribute('open');
+    $('#dt-inner').innerHTML = detailMessageHTML(w, '正在加载词条详情…');
+    if (!isOpen()) {
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+      else dlg.setAttribute('open', '');
+    }
+    try {
+      await ensureDetails([w]);
+    } catch (err) {
+      if (seq !== detailSeq || !isOpen()) return;
+      $('#dt-inner').innerHTML = detailMessageHTML(w, '词条详情加载失败，请检查网络后重试。', true);
+      toast('词条详情加载失败，请检查网络后重试');
+      return;
+    }
+    if (seq !== detailSeq || !isOpen()) return;
+    $('#dt-inner').innerHTML = detailHTML(w);
   }
 
   function closeDetail() {
+    detailSeq += 1;
     const dlg = $('#dlg-detail');
     if (typeof dlg.close === 'function') dlg.close();
     else dlg.removeAttribute('open');
@@ -2520,6 +2637,25 @@ kbd {
     return `<span class="qz-correct">${esc(answer)}</span><span class="qz-diff">你写的是：${out}</span>`;
   }
 
+  let reviewDetailSeq = 0;
+
+  function paintReviewCard(w, token) {
+    if (token !== reviewDetailSeq || !w || RV.queue[RV.idx] !== w) return;
+    const stage = $('#rv-stage');
+    stage.innerHTML = RV.mode === 'learn' ? learnCardHTML(w)
+      : (RV.mode === 'quiz' && RV.quizType === 'spell') ? spellCardHTML(w)
+      : recallCardHTML(w);
+    if (RV.mode === 'quiz' && RV.quizType === 'spell' && !(RV.spell && RV.spell.checked)) {
+      const input = $('#qz-input');
+      if (input) {
+        input.focus();
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); checkSpell(); }
+        });
+      }
+    }
+  }
+
   function renderReview() {
     const stage = $('#rv-stage');
     const total = RV.queue.length;
@@ -2533,20 +2669,17 @@ kbd {
     const hintEl = $('#hint');
     if (hintEl) hintEl.innerHTML = HINT_BY_MODE[hintKey];
 
-    if (!total) { stage.innerHTML = emptyStateHTML(); return; }
-    if (RV.idx >= total) { recordQuiz(); stage.innerHTML = finishStateHTML(); return; }
+    if (!total) { reviewDetailSeq += 1; stage.innerHTML = emptyStateHTML(); return; }
+    if (RV.idx >= total) { reviewDetailSeq += 1; recordQuiz(); stage.innerHTML = finishStateHTML(); return; }
     const w = RV.queue[RV.idx];
-    stage.innerHTML = RV.mode === 'learn' ? learnCardHTML(w)
-      : (RV.mode === 'quiz' && RV.quizType === 'spell') ? spellCardHTML(w)
-      : recallCardHTML(w);
-    if (RV.mode === 'quiz' && RV.quizType === 'spell' && !(RV.spell && RV.spell.checked)) {
-      const input = $('#qz-input');
-      if (input) {
-        input.focus();
-        input.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') { e.preventDefault(); checkSpell(); }
-        });
-      }
+    const token = ++reviewDetailSeq;
+    paintReviewCard(w, token);
+    if (!(RV.mode === 'quiz' && RV.quizType === 'spell') && !hasDetails(w)) {
+      ensureDetails([w]).then(() => {
+        if (token === reviewDetailSeq && RV.queue[RV.idx] === w) paintReviewCard(w, token);
+      }).catch(() => {
+        if (token === reviewDetailSeq) toast('例句与扩展详情加载失败，仍可继续学习');
+      });
     }
   }
 
@@ -3274,8 +3407,13 @@ kbd {
 
   /* 词条详情弹窗：点 ✕ 或点背景关闭（Esc 由 <dialog> 原生处理） */
   $('#dlg-detail').addEventListener('click', (e) => {
+    if (e.target.closest('[data-act="dt-retry"]')) {
+      if (detailRetryWord) openDetail(detailRetryWord);
+      return;
+    }
     if (e.target.closest('[data-act="dt-close"]') || e.target.id === 'dlg-detail') closeDetail();
   });
+  $('#dlg-detail').addEventListener('close', () => { detailSeq += 1; });
 
   $('#tabs').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');
